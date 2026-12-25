@@ -205,3 +205,15 @@ def test_history_reads_only_the_tail_of_a_long_transcript(
     history = hook_module.build_session_history(transcript)
 
     assert history is not None and history.start_index_by_user_row_uuid
+
+
+def test_migrated_dead_sessions_are_swept_without_waiting(
+    hook_module: Any, fixture_transcript_path: Any, fake_langfuse: Any, isolated_hook_state: Path
+) -> None:
+    """Migration keeps each session's last-save time, so dead ones are cleared at once."""
+    _write_legacy_state_with_dead_sessions(isolated_hook_state, count=3)
+
+    _emit(hook_module, fake_langfuse, "session-a", fixture_transcript_path("simple_turn"))
+
+    dead = json.loads(hook_module.session_state_path(f"{0:064x}").read_text(encoding="utf-8"))
+    assert dead["open_turn"] == {}, "migrated files looked fresh, so their held rows stayed"

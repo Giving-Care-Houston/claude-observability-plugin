@@ -580,6 +580,12 @@ def migrate_legacy_state() -> None:
                 if field_name in entry:
                     entry[field_name] = slim_held_value(entry[field_name])
             _write_json_atomic(path, entry)
+            # The file's mtime is the session's last save, which the sweep reads.
+            try:
+                saved = datetime.fromisoformat(str(entry.get("updated")).replace("Z", "+00:00")).timestamp()
+                os.utime(path, (saved, saved))
+            except (TypeError, ValueError, OSError):
+                pass
             migrated += 1
         os.replace(STATE_FILE, STATE_FILE.with_name(STATE_FILE.name + ".migrated"))
         info(f"migrated {migrated} session(s) from {STATE_FILE.name} to {sessions_dir()}")
