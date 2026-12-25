@@ -36,8 +36,11 @@ def _session_entry(hook_module: Any, session_id: str, transcript: Path) -> dict[
     return entry
 
 
-def _write_legacy_state_with_dead_sessions(state_dir: Path, count: int = 2000, row_chars: int = 50_000) -> None:
-    """The old single-file layout with `count` sessions that died holding an open turn."""
+def _write_legacy_state_with_dead_sessions(
+    state_dir: Path, count: int = 2000, row_chars: int = 50_000, idle_hours: float = 48
+) -> None:
+    """The old single-file layout with `count` sessions that died holding an open turn,
+    last written `idle_hours` ago by a pre-fork hook."""
     old = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     blob = "x" * row_chars
     state = {
@@ -55,7 +58,10 @@ def _write_legacy_state_with_dead_sessions(state_dir: Path, count: int = 2000, r
         for i in range(count)
     }
     state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / "langfuse_state.json").write_text(json.dumps(state), encoding="utf-8")
+    legacy = state_dir / "langfuse_state.json"
+    legacy.write_text(json.dumps(state), encoding="utf-8")
+    stamp = time.time() - idle_hours * 3600
+    os.utime(legacy, (stamp, stamp))
 
 
 def test_2000_dead_sessions_do_not_slow_a_run(
@@ -127,11 +133,39 @@ def test_an_existing_state_file_migrates_without_sending_turns_twice(
     key = hook_module.get_session_state_key("session-m", str(transcript))
     entry = _session_entry(hook_module, "session-m", transcript)
     shutil.rmtree(hook_module.sessions_dir())
-    (isolated_hook_state / "langfuse_state.json").write_text(json.dumps({key: entry}), encoding="utf-8")
+    legacy = isolated_hook_state / "langfuse_state.json"
+    legacy.write_text(json.dumps({key: entry}), encoding="utf-8")
 
     assert _emit(hook_module, fake_langfuse, "session-m", transcript) == 0, "migration re-sent a turn"
-    assert not (isolated_hook_state / "langfuse_state.json").exists()
     assert _session_entry(hook_module, "session-m", transcript)["turn_count"] == 1
+    assert legacy.exists(), "sessions still on the old hook need the old file"
+
+    stamp = time.time() - (hook_module.LEGACY_RETIRE_HOURS + 1) * 3600
+    os.utime(legacy, (stamp, stamp))
+    assert _emit(hook_module, fake_langfuse, "session-m", transcript) == 0
+    assert not legacy.exists(), "an old file nobody writes anymore should be retired"
+
+
+def test_a_session_moving_off_the_old_hook_continues_from_its_newest_entry(
+    hook_module: Any, fixture_transcript_path: Any, fake_langfuse: Any, isolated_hook_state: Path, tmp_path: Path
+) -> None:
+    """A session that ran on the old hook after the split must not resend its turns."""
+    _write_legacy_state_with_dead_sessions(isolated_hook_state, count=1, idle_hours=0)
+    transcript = tmp_path / "transcript.jsonl"
+    shutil.copy(fixture_transcript_path("simple_turn"), transcript)
+    _emit(hook_module, fake_langfuse, "other-session", fixture_transcript_path("tool_turn"))
+
+    # Meanwhile the old hook sends this session's turn and records it in the old file.
+    assert _emit(hook_module, fake_langfuse, "session-old", transcript) == 1
+    key = hook_module.get_session_state_key("session-old", str(transcript))
+    entry = _session_entry(hook_module, "session-old", transcript)
+    hook_module.session_state_path(key).unlink()
+    legacy = isolated_hook_state / "langfuse_state.json"
+    state = json.loads(legacy.read_text(encoding="utf-8"))
+    state[key] = entry
+    legacy.write_text(json.dumps(state), encoding="utf-8")
+
+    assert _emit(hook_module, fake_langfuse, "session-old", transcript) == 0, "the turn was sent twice"
 
 
 def test_a_big_backlog_is_read_in_pieces_and_sent_once(

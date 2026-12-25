@@ -166,6 +166,9 @@ MAX_READ_BYTES = _int_opt("CC_LANGFUSE_MAX_READ_BYTES", 64 * 1024 * 1024)
 # Generation history is rebuilt from at most this many bytes at the transcript's end.
 HISTORY_BYTES = _int_opt("CC_LANGFUSE_HISTORY_BYTES", 32 * 1024 * 1024)
 SESSION_TTL_DAYS = 30
+# Sessions started before this fork keep writing the old single file until
+# they restart; it is split and renamed once nobody has written it this long.
+LEGACY_RETIRE_HOURS = 24
 
 
 @dataclass
@@ -553,6 +556,30 @@ def slim_held_value(value: Any, max_chars: int = MAX_CHARS) -> Any:
         return {k: slim_held_value(v, max_chars) for k, v in value.items()}
     return value
 
+def _slim_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    for field_name in ("open_turn", "pending_agent_turns"):
+        if field_name in entry:
+            entry[field_name] = slim_held_value(entry[field_name])
+    return entry
+
+def retire_idle_legacy_state() -> None:
+    """Split and rename the old single file once nothing has written it for
+    LEGACY_RETIRE_HOURS. One stat per run."""
+    try:
+        idle_s = time.time() - STATE_FILE.stat().st_mtime
+    except OSError:
+        return
+    if idle_s > LEGACY_RETIRE_HOURS * 3600:
+        migrate_legacy_state()
+
+def legacy_entry(key: str) -> Dict[str, Any]:
+    """This session's entry in the old single file, while that file is live.
+    Read only when the session has no file of its own yet."""
+    if not STATE_FILE.exists():
+        return {}
+    entry = _read_json(STATE_FILE).get(key)
+    return _slim_entry(entry) if isinstance(entry, dict) else {}
+
 def migrate_legacy_state() -> None:
     """Split the old single state file into per-session files, once."""
     if not STATE_FILE.exists():
@@ -572,10 +599,7 @@ def migrate_legacy_state() -> None:
             path = session_state_path(str(key))
             if not isinstance(entry, dict) or len(str(key)) != 64 or path.exists():
                 continue
-            for field_name in ("open_turn", "pending_agent_turns"):
-                if field_name in entry:
-                    entry[field_name] = slim_held_value(entry[field_name])
-            _write_json_atomic(path, entry)
+            _write_json_atomic(path, _slim_entry(entry))
             # The file's mtime is the session's last save, which the sweep reads.
             try:
                 saved = datetime.fromisoformat(str(entry.get("updated")).replace("Z", "+00:00")).timestamp()
@@ -588,8 +612,8 @@ def migrate_legacy_state() -> None:
 
 def load_session_entry(key: str) -> Dict[str, Any]:
     """The saved state of one session, as {key: entry} (empty when new)."""
-    migrate_legacy_state()
-    entry = _read_json(session_state_path(key))
+    retire_idle_legacy_state()
+    entry = _read_json(session_state_path(key)) or legacy_entry(key)
     return {key: entry} if entry else {}
 
 def get_session_state_key(session_id: str, transcript_path: str) -> str:

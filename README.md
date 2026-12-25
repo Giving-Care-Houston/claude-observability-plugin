@@ -85,7 +85,9 @@ Code.
 ## State and memory (GCH fork)
 
 Each session keeps its own small state file in `~/.claude/state/sessions/`.
-An old `langfuse_state.json` is split into those files on the first run and
+An old `langfuse_state.json` stays in place while sessions started on an older
+hook still write it: a session with no file of its own takes its entry from it
+once. After 24 hours with no writes it is split into per-session files and
 renamed to `langfuse_state.json.migrated`. Settings:
 
 - `CC_LANGFUSE_STALE_HOURS` (default 6): a session that has not saved for this
