@@ -299,7 +299,6 @@ def test_a_session_an_old_hook_moved_on_after_retirement_resumes_from_there(
     assert own.exists()
     os.utime(own, (stamp, stamp))
 
-    # The old hook wakes, sends this session's turn and saves its offset in the old file.
     shutil.copy(fixture_transcript_path("simple_turn"), transcript)
     state = json.loads(legacy.read_text(encoding="utf-8"))
     state[key] = {"offset": transcript.stat().st_size, "turn_count": 1, "buffer": ""}
@@ -326,11 +325,10 @@ def test_a_second_hook_waiting_on_the_lock_does_not_retire_again(
     _write_legacy_state_with_dead_sessions(isolated_hook_state, count=2)
     hook_module.migrate_legacy_state()
     legacy = isolated_hook_state / "langfuse_state.json"
-    # An old hook saves fresh held rows after the first split.
     state = json.loads(legacy.read_text(encoding="utf-8"))
     state[f"{0:064x}"]["open_turn"] = {"rows": [{"uuid": "fresh"}]}
     legacy.write_text(json.dumps(state), encoding="utf-8")
 
-    hook_module.migrate_legacy_state()  # a second hook that passed the marker check before the first finished
+    hook_module.migrate_legacy_state()
 
     assert json.loads(legacy.read_text(encoding="utf-8"))[f"{0:064x}"]["open_turn"] == {"rows": [{"uuid": "fresh"}]}
