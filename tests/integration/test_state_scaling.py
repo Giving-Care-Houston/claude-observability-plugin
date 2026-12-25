@@ -24,14 +24,16 @@ def _config(hook_module: Any) -> Any:
 
 
 def _emit(hook_module: Any, fake_langfuse: Any, session_id: str, transcript: Path, *, end: bool = True) -> int:
-    return hook_module.emit_new_turns_from_transcript(
+    emitted: int = hook_module.emit_new_turns_from_transcript(
         fake_langfuse, _config(hook_module), session_id, transcript, flush_deferred_agent_turns=end
     )
+    return emitted
 
 
-def _session_entry(hook_module: Any, session_id: str, transcript: Path) -> dict:
+def _session_entry(hook_module: Any, session_id: str, transcript: Path) -> dict[str, Any]:
     key = hook_module.get_session_state_key(session_id, str(transcript))
-    return json.loads(hook_module.session_state_path(key).read_text(encoding="utf-8"))
+    entry: dict[str, Any] = json.loads(hook_module.session_state_path(key).read_text(encoding="utf-8"))
+    return entry
 
 
 def _write_legacy_state_with_dead_sessions(state_dir: Path, count: int = 2000, row_chars: int = 50_000) -> None:
@@ -94,7 +96,7 @@ def test_two_sessions_ending_a_turn_together_lose_nothing(
 ) -> None:
     _write_legacy_state_with_dead_sessions(isolated_hook_state)
     transcripts = {"session-a": fixture_transcript_path("simple_turn"), "session-b": fixture_transcript_path("tool_turn")}
-    results: dict = {}
+    results: dict[str, Any] = {}
     barrier = threading.Barrier(2)
 
     def run(session_id: str) -> None:
@@ -141,7 +143,7 @@ def test_a_big_backlog_is_read_in_pieces_and_sent_once(
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text("".join(text.replace("simple-1", f"simple-1-n{n}") for n in range(5)), encoding="utf-8")
     monkeypatch.setattr(hook_module, "MAX_READ_BYTES", 512)
-    reads: list = []
+    reads: list[int] = []
     original = hook_module.read_new_jsonl
 
     def spy(path: Path, state: Any) -> Any:
@@ -190,7 +192,7 @@ def test_history_reads_only_the_tail_of_a_long_transcript(
     transcript = tmp_path / "long.jsonl"
     transcript.write_text(("\n" * 4000) + text, encoding="utf-8")
     monkeypatch.setattr(hook_module, "HISTORY_BYTES", len(text.encode()) + 10)
-    opened: list = []
+    opened: list[Any] = []
     real_open = open
 
     def tracking_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
