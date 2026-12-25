@@ -95,8 +95,9 @@ wakes later carries on instead of resending its transcript. Settings:
   long loses its held rows (the turn it was still waiting on). Its offset stays.
 - `CC_LANGFUSE_MAX_READ_BYTES` (default 64 MB): the most transcript bytes one
   read takes; a bigger backlog is processed in rounds.
-- `CC_LANGFUSE_RUN_BUDGET_S` (default 60): a catch-up stops between rounds
-  after this long; the next run continues. The hooks' `timeout` in
+- `CC_LANGFUSE_RUN_BUDGET_S` (default 60): a Stop run's catch-up stops
+  between rounds after this long; the next run continues. SessionEnd reads on
+  to the end, since no run follows it. The hooks' `timeout` in
   `hooks/hooks.json` is 120 s, so Claude Code never cuts a round in half.
   SessionEnd hooks share a 1.5 s budget that plugin timeouts cannot raise; set
   `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` to give them more.

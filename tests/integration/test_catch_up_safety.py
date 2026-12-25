@@ -30,7 +30,6 @@ def test_a_turn_cut_between_pieces_ends_with_its_final_answer(
     hook_module: Any, fixture_transcript_path: Any, fake_langfuse: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transcript = fixture_transcript_path("tool_turn")
-    # The first piece ends after the tool result, before the closing answer.
     _emit_in_pieces(hook_module, fake_langfuse, transcript, _cut_after(transcript, 3), monkeypatch)
 
     roots = _roots(fake_langfuse)
@@ -42,7 +41,6 @@ def test_an_agent_turn_cut_between_pieces_ends_with_its_final_answer(
     hook_module: Any, fixture_transcript_path: Any, fake_langfuse: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transcript = fixture_transcript_path("async_agent_completed")
-    # The first piece ends after the delivered agent result, before the summary.
     _emit_in_pieces(hook_module, fake_langfuse, transcript, _cut_after(transcript, 13), monkeypatch)
 
     roots = _roots(fake_langfuse)
@@ -102,3 +100,20 @@ def test_a_catch_up_stops_between_pieces_before_the_hook_timeout(
     for _ in range(100):
         hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-slow", transcript)
     assert len(_roots(fake_langfuse)) == 5, "a turn was lost or sent twice"
+
+
+def test_session_end_reads_to_the_end_despite_the_run_budget(
+    hook_module: Any, fixture_transcript_path: Any, fake_langfuse: Any, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = fixture_transcript_path("simple_turn").read_text(encoding="utf-8")
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("".join(text.replace("simple-1", f"simple-1-n{n}") for n in range(5)), encoding="utf-8")
+    monkeypatch.setattr(hook_module, "MAX_READ_BYTES", 512)
+    monkeypatch.setattr(hook_module, "RUN_BUDGET_S", 0)
+
+    emitted = hook_module.emit_new_turns_from_transcript(
+        fake_langfuse, _config(hook_module), "session-end", transcript, flush_deferred_agent_turns=True
+    )
+
+    assert emitted == 5, "no later run follows SessionEnd, so it must not pause"

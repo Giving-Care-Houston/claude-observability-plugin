@@ -274,9 +274,63 @@ def test_an_old_hook_waking_after_retirement_keeps_its_offset(
     own = json.loads(hook_module.session_state_path(f"{0:064x}").read_text(encoding="utf-8"))
     assert own["offset"] == 10
 
-    # Retired once: a later run with the kept file idle again does not split it again.
     stamp = time.time() - (hook_module.LEGACY_RETIRE_HOURS + 1) * 3600
     os.utime(legacy, (stamp, stamp))
     hook_module.session_state_path(f"{1:064x}").unlink()
     _emit(hook_module, fake_langfuse, "session-b", fixture_transcript_path("tool_turn"))
     assert not hook_module.session_state_path(f"{1:064x}").exists()
+
+
+def test_a_session_an_old_hook_moved_on_after_retirement_resumes_from_there(
+    hook_module: Any, fixture_transcript_path: Any, fake_langfuse: Any, isolated_hook_state: Path, tmp_path: Path
+) -> None:
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    key = hook_module.get_session_state_key("session-w", str(transcript))
+    _write_legacy_state_with_dead_sessions(isolated_hook_state, count=1)
+    legacy = isolated_hook_state / "langfuse_state.json"
+    state = json.loads(legacy.read_text(encoding="utf-8"))
+    state[key] = {"offset": 0, "turn_count": 0}
+    legacy.write_text(json.dumps(state), encoding="utf-8")
+    stamp = time.time() - (hook_module.LEGACY_RETIRE_HOURS + 1) * 3600
+    os.utime(legacy, (stamp, stamp))
+    _emit(hook_module, fake_langfuse, "other", fixture_transcript_path("tool_turn"))
+    own = hook_module.session_state_path(key)
+    assert own.exists()
+    os.utime(own, (stamp, stamp))
+
+    # The old hook wakes, sends this session's turn and saves its offset in the old file.
+    shutil.copy(fixture_transcript_path("simple_turn"), transcript)
+    state = json.loads(legacy.read_text(encoding="utf-8"))
+    state[key] = {"offset": transcript.stat().st_size, "turn_count": 1, "buffer": ""}
+    legacy.write_text(json.dumps(state), encoding="utf-8")
+
+    assert _emit(hook_module, fake_langfuse, "session-w", transcript) == 0, "the old hook's turn was sent again"
+
+
+def test_an_empty_idle_old_file_does_not_stop_the_hook(
+    hook_module: Any, fixture_transcript_path: Any, fake_langfuse: Any, isolated_hook_state: Path
+) -> None:
+    isolated_hook_state.mkdir(parents=True, exist_ok=True)
+    legacy = isolated_hook_state / "langfuse_state.json"
+    legacy.write_text("{}", encoding="utf-8")
+    stamp = time.time() - (hook_module.LEGACY_RETIRE_HOURS + 1) * 3600
+    os.utime(legacy, (stamp, stamp))
+
+    assert _emit(hook_module, fake_langfuse, "session-e", fixture_transcript_path("simple_turn")) == 1
+
+
+def test_a_second_hook_waiting_on_the_lock_does_not_retire_again(
+    hook_module: Any, isolated_hook_state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_legacy_state_with_dead_sessions(isolated_hook_state, count=2)
+    hook_module.migrate_legacy_state()
+    legacy = isolated_hook_state / "langfuse_state.json"
+    # An old hook saves fresh held rows after the first split.
+    state = json.loads(legacy.read_text(encoding="utf-8"))
+    state[f"{0:064x}"]["open_turn"] = {"rows": [{"uuid": "fresh"}]}
+    legacy.write_text(json.dumps(state), encoding="utf-8")
+
+    hook_module.migrate_legacy_state()  # a second hook that passed the marker check before the first finished
+
+    assert json.loads(legacy.read_text(encoding="utf-8"))[f"{0:064x}"]["open_turn"] == {"rows": [{"uuid": "fresh"}]}

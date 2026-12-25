@@ -169,8 +169,6 @@ SESSION_TTL_DAYS = 30
 # Sessions started before this fork keep writing the old single file until
 # they restart; it is split and renamed once nobody has written it this long.
 LEGACY_RETIRE_HOURS = 24
-# A catch-up stops between pieces after this many seconds, well inside the Stop
-# hook timeout in hooks/hooks.json (120 s), so a cancel never lands mid-piece.
 RUN_BUDGET_S = _int_opt("CC_LANGFUSE_RUN_BUDGET_S", 60)
 
 
@@ -580,9 +578,6 @@ def retire_idle_legacy_state() -> None:
     if idle_s > LEGACY_RETIRE_HOURS * 3600:
         migrate_legacy_state()
 
-# What an old hook needs to carry on from where it stopped. Held rows are left
-# out: they are what made the file big, and after a day idle the sweep would
-# have dropped them anyway (STALE_HELD_HOURS).
 LEGACY_POSITION_FIELDS = ("offset", "buffer", "turn_count", "turn_numbers", "updated")
 
 def legacy_entry(key: str) -> Dict[str, Any]:
@@ -604,7 +599,7 @@ def migrate_legacy_state() -> None:
     # Generous timeout: a big legacy file takes seconds to split, and every
     # other session waits for it rather than dropping its turn.
     with FileLock(LOCK_FILE, timeout_s=300):
-        if not STATE_FILE.exists():
+        if not STATE_FILE.exists() or legacy_retired_marker().exists():
             return
         try:
             legacy = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -630,14 +625,30 @@ def migrate_legacy_state() -> None:
             if isinstance(entry, dict)
         }
         _write_json_atomic(STATE_FILE, positions)
+        sessions_dir().mkdir(parents=True, exist_ok=True)
         legacy_retired_marker().touch()
         info(f"migrated {migrated} session(s) from {STATE_FILE.name} to {sessions_dir()}")
 
 def load_session_entry(key: str) -> Dict[str, Any]:
     """The saved state of one session, as {key: entry} (empty when new)."""
     retire_idle_legacy_state()
-    entry = _read_json(session_state_path(key)) or legacy_entry(key)
+    path = session_state_path(key)
+    entry = _read_json(path)
+    if not entry:
+        entry = legacy_entry(key)
+    elif old_hook_wrote_since(path):
+        newer = legacy_entry(key)
+        if int(newer.get("offset", 0)) > int(entry.get("offset", 0)):
+            entry = newer
     return {key: entry} if entry else {}
+
+def old_hook_wrote_since(path: Path) -> bool:
+    """An old hook may move a session on after the split; the cut-down file is
+    small by then, so comparing costs little."""
+    try:
+        return legacy_retired_marker().exists() and STATE_FILE.stat().st_mtime > path.stat().st_mtime
+    except OSError:
+        return False
 
 def get_session_state_key(session_id: str, transcript_path: str) -> str:
     # stable key even if session_id collides
@@ -3674,9 +3685,7 @@ def emit_new_turns_from_transcript(
 
             # The still-open trailing turn ships once its async activity is
             # provably resolved (agent-less turns: at their own Stop); until
-            # then its rows keep being held and nothing is emitted. A piece
-            # that stopped short of the file end may have cut the turn, and
-            # its root output is final once sent, so wait for the last piece.
+            # then its rows keep being held and nothing is emitted.
             if not session_state.more_to_read:
                 emit_ready_observations_of_open_turn(
                     langfuse,
@@ -3696,12 +3705,10 @@ def emit_new_turns_from_transcript(
             # duplicate window): progress is persisted before the SDK flush in
             # main(); a dropped flush leaves emitted_keys pointing at spans that
             # never reached the server.
-            # A failed save means the next piece would start from the old
-            # offset and send this piece again, so stop here.
             saved = save_session_state(state, key, session_state)
             if not saved or not session_state.more_to_read or session_state.offset == offset_before:
                 return total_emitted
-            if time.monotonic() - started > RUN_BUDGET_S:
+            if not flush_deferred_agent_turns and time.monotonic() - started > RUN_BUDGET_S:
                 info(f"catch-up paused at byte {session_state.offset} after {RUN_BUDGET_S}s; the next run continues")
                 return total_emitted
 
