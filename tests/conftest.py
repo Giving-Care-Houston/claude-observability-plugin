@@ -134,6 +134,14 @@ def fixture_transcript_path() -> Any:
     return _path
 
 
+def read_session_states(state_dir: Path) -> dict[str, Any]:
+    """Every saved session state, keyed like the old single state file."""
+    return {
+        path.stem: json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((state_dir / "sessions").glob("*.json"))
+    }
+
+
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 

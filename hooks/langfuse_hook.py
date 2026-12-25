@@ -153,6 +153,23 @@ STATE_FILE = STATE_DIR / "langfuse_state.json"
 LOCK_FILE = STATE_DIR / "langfuse_state.lock"
 
 
+def _int_opt(name: str, default: int) -> int:
+    try:
+        return int(_opt(name) or default)
+    except ValueError:
+        return default
+
+# A session that has not saved for this long is treated as dead: its held rows
+# are dropped (offset and counters stay). Sessions that end without SessionEnd
+# otherwise keep their open turn on disk until the 30-day TTL.
+STALE_HELD_HOURS = _int_opt("CC_LANGFUSE_STALE_HOURS", 6)
+# Most transcript bytes one read takes; a bigger backlog is processed in rounds.
+MAX_READ_BYTES = _int_opt("CC_LANGFUSE_MAX_READ_BYTES", 64 * 1024 * 1024)
+# Generation history is rebuilt from at most this many bytes at the transcript's end.
+HISTORY_BYTES = _int_opt("CC_LANGFUSE_HISTORY_BYTES", 32 * 1024 * 1024)
+SESSION_TTL_DAYS = 30
+
+
 @dataclass
 class LangfuseConfig:
     public_key: str
@@ -504,13 +521,74 @@ class FileLock:
 
 
 # ----------------- State file reading and writing -----------------
-def load_hook_state() -> Dict[str, Any]:
+# One small JSON file per session under STATE_DIR/sessions, so a run reads and
+# writes only its own session. The old single file (every session in one
+# document, rewritten on every turn) is split once by migrate_legacy_state.
+def sessions_dir() -> Path:
+    return STATE_DIR / "sessions"
+
+def session_state_path(key: str) -> Path:
+    return sessions_dir() / f"{key}.json"
+
+def _read_json(path: Path) -> Dict[str, Any]:
     try:
-        if not STATE_FILE.exists():
-            return {}
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
+    return data if isinstance(data, dict) else {}
+
+def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+def slim_held_value(value: Any, max_chars: int = MAX_CHARS) -> Any:
+    """Cut strings longer than max_chars in held rows before they are saved.
+
+    Emission truncates text to MAX_CHARS anyway, so a held tool result does
+    not need its full body on disk. Cut text keeps one extra char, so it still
+    reads as truncated; a cut base64 image falls back to its text marker."""
+    if isinstance(value, str):
+        return value if len(value) <= max_chars else value[: max_chars + 1]
+    if isinstance(value, list):
+        return [slim_held_value(v, max_chars) for v in value]
+    if isinstance(value, dict):
+        return {k: slim_held_value(v, max_chars) for k, v in value.items()}
+    return value
+
+def migrate_legacy_state() -> None:
+    """Split the old single state file into per-session files, once."""
+    if not STATE_FILE.exists():
+        return
+    # Generous timeout: a big legacy file takes seconds to split, and every
+    # other session waits for it rather than dropping its turn.
+    with FileLock(LOCK_FILE, timeout_s=300):
+        if not STATE_FILE.exists():
+            return
+        try:
+            legacy = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception as e:
+            info(f"legacy state file unreadable, starting fresh: {type(e).__name__}: {e}")
+            legacy = {}
+        migrated = 0
+        for key, entry in (legacy.items() if isinstance(legacy, dict) else []):
+            path = session_state_path(str(key))
+            if not isinstance(entry, dict) or len(str(key)) != 64 or path.exists():
+                continue
+            for field_name in ("open_turn", "pending_agent_turns"):
+                if field_name in entry:
+                    entry[field_name] = slim_held_value(entry[field_name])
+            _write_json_atomic(path, entry)
+            migrated += 1
+        os.replace(STATE_FILE, STATE_FILE.with_name(STATE_FILE.name + ".migrated"))
+        info(f"migrated {migrated} session(s) from {STATE_FILE.name} to {sessions_dir()}")
+
+def load_session_entry(key: str) -> Dict[str, Any]:
+    """The saved state of one session, as {key: entry} (empty when new)."""
+    migrate_legacy_state()
+    entry = _read_json(session_state_path(key))
+    return {key: entry} if entry else {}
 
 def get_session_state_key(session_id: str, transcript_path: str) -> str:
     # stable key even if session_id collides
@@ -537,6 +615,8 @@ class SessionState:
     # partially emitted turn across firings and across the open -> closed ->
     # deferred transitions; entries are dropped once the turn is finalized.
     turn_progress: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Not saved: set by read_new_jsonl when it stopped at MAX_READ_BYTES.
+    more_to_read: bool = False
 
 def get_session_state(global_state: Dict[str, Any], key: str) -> SessionState:
     s = global_state.get(key, {})
@@ -579,8 +659,53 @@ def update_session_state(global_state: Dict[str, Any], key: str, session_state: 
         "updated": datetime.now(timezone.utc).isoformat(),
     }
 
-def sweep_stale_session_locks(state: Dict[str, Any], cutoff: datetime) -> None:
-    live = {k[:16] for k in state if isinstance(k, str)}
+def _drop_held_rows_of_dead_session(key: str, path: Path) -> None:
+    """Empty a dead session's held rows; offset, counters and mtime stay."""
+    try:
+        with FileLock(get_session_lock_path(key), timeout_s=0):
+            st = path.stat()
+            entry = _read_json(path)
+            if not entry:
+                return
+            entry["open_turn"] = {}
+            entry["pending_agent_turns"] = []
+            entry["pending_task_notifications"] = []
+            _write_json_atomic(path, entry)
+            # Keep the old mtime so the 30-day TTL still counts from the last real save.
+            os.utime(path, (st.st_atime, st.st_mtime))
+        debug(f"dropped held rows of dead session {key[:16]}")
+    except (TimeoutError, OSError):
+        pass
+
+
+def sweep_session_states() -> None:
+    """Expire sessions past the TTL, drop held rows of sessions dead for
+    STALE_HELD_HOURS, and remove lock files no session owns. Costs one stat
+    per session file; only files that need a change are opened."""
+    now = time.time()
+    ttl_cutoff = now - SESSION_TTL_DAYS * 86400
+    stale_cutoff = now - STALE_HELD_HOURS * 3600
+    live = set()
+    try:
+        entries = list(os.scandir(sessions_dir()))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.name.endswith(".json"):
+            continue
+        key = entry.name[: -len(".json")]
+        try:
+            st = entry.stat()
+            if st.st_mtime < ttl_cutoff:
+                os.unlink(entry.path)
+                continue
+        except OSError:
+            continue
+        live.add(key[:16])
+        # A session file with no held rows is a few hundred bytes.
+        if st.st_mtime < stale_cutoff and st.st_size > 4096:
+            _drop_held_rows_of_dead_session(key, Path(entry.path))
+
     try:
         locks = list(STATE_DIR.glob("langfuse_state.*.lock"))
     except OSError:
@@ -590,40 +715,22 @@ def sweep_stale_session_locks(state: Dict[str, Any], cutoff: datetime) -> None:
         if len(stem) != 16 or stem in live:
             continue
         try:
-            if lock.stat().st_mtime < cutoff.timestamp():
+            if lock.stat().st_mtime < ttl_cutoff:
                 lock.unlink()
         except OSError:
             pass
 
 
-def save_hook_state(state: Dict[str, Any]) -> None:
-    try:
-        # Drop session entries older than 30 days to keep the file bounded.
-        cutoff = datetime.now(timezone.utc) - timedelta(days=30)
-        for k in list(state.keys()):
-            entry = state.get(k)
-            if not isinstance(entry, dict):
-                continue
-            updated = entry.get("updated")
-            if not isinstance(updated, str):
-                continue
-            try:
-                ts = datetime.fromisoformat(updated.replace("Z", "+00:00"))
-            except Exception:
-                continue
-            if ts < cutoff:
-                del state[k]
-        sweep_stale_session_locks(state, cutoff)
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, STATE_FILE)
-    except Exception as e:
-        debug(f"save_hook_state failed: {e}")
-
 def save_session_state(global_state: Dict[str, Any], key: str, session_state: SessionState) -> None:
     update_session_state(global_state, key, session_state)
-    save_hook_state(global_state)
+    entry = dict(global_state[key])
+    entry["open_turn"] = slim_held_value(entry["open_turn"])
+    entry["pending_agent_turns"] = slim_held_value(entry["pending_agent_turns"])
+    try:
+        _write_json_atomic(session_state_path(key), entry)
+        sweep_session_states()
+    except Exception as e:
+        debug(f"save_session_state failed: {e}")
 
 
 # ----------------- Transcript row parsing -----------------
@@ -886,8 +993,21 @@ def read_new_jsonl(transcript_path: Path, session_state: SessionState) -> Tuple[
             session_state.turn_progress = {}
         with open(transcript_path, "rb") as f:
             f.seek(session_state.offset)
-            chunk = f.read()
-            new_offset = f.tell()
+            chunk = f.read(MAX_READ_BYTES)
+            # A line longer than the cap is read to its end, so a piece
+            # always holds at least one whole row.
+            while b"\n" not in chunk:
+                more = f.read(MAX_READ_BYTES)
+                if not more:
+                    break
+                chunk += more
+            if f.tell() < file_size:
+                # Stopped early: keep only complete lines for this round.
+                cut = chunk.rfind(b"\n")
+                if cut >= 0:
+                    chunk = chunk[: cut + 1]
+            new_offset = session_state.offset + len(chunk)
+        session_state.more_to_read = new_offset < file_size
     except Exception as e:
         debug(f"read_new_jsonl failed: {e}")
         return [], session_state
@@ -1565,6 +1685,8 @@ def get_new_turns_from_transcript(
 ) -> Tuple[List[Turn], SessionState]:
     rows, session_state = read_new_jsonl(transcript_path, session_state)
     task_id_to_tool_use_id = get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id)
+    # SessionEnd flushes only on the round that reaches the end of the file.
+    flush_deferred_agent_turns = flush_deferred_agent_turns and not session_state.more_to_read
 
     if session_id and rows:
         if transcript_file_belongs_to_session(transcript_path, session_id):
@@ -2171,16 +2293,44 @@ class SessionHistory:
         return self.messages[:start_index]
 
 
+def read_jsonl_tail(path: Path, max_bytes: int) -> Optional[List[Dict[str, Any]]]:
+    """Parse the rows in the last max_bytes of a JSONL file, skipping the
+    partial first line of the window."""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - max_bytes)
+            f.seek(start)
+            if start:
+                f.readline()
+            rows: List[Dict[str, Any]] = []
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+            return rows
+    except OSError:
+        return None
+
+
 def build_session_history(
     transcript_path: Path,
     task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
 ) -> Optional[SessionHistory]:
-    """Rebuild the conversation of the whole transcript file as ChatML.
+    """Rebuild the conversation of the transcript as ChatML.
 
-    Reads from byte 0 on purpose: the emission offset only tracks what was
-    exported, while a generation input needs every earlier message.
+    Reads from the end, not the emission offset: a generation input needs the
+    earlier messages too. Only the last HISTORY_BYTES are read, so on a very
+    long transcript the oldest turns drop out of the history (and a turn that
+    starts before the window gets no history prefix).
     """
-    rows = read_subagent_jsonl(transcript_path)
+    rows = read_jsonl_tail(transcript_path, HISTORY_BYTES)
     if not rows:
         return None
     history = SessionHistory()
@@ -3418,45 +3568,69 @@ def emit_new_turns_from_transcript(
     key = get_session_state_key(session_id, str(transcript_path))
 
     with FileLock(get_session_lock_path(key)):
-        with FileLock(LOCK_FILE):
-            state = load_hook_state()
-        session_state = get_session_state(state, key)
+        total_emitted = 0
+        # A backlog bigger than MAX_READ_BYTES is processed in rounds, each
+        # saved before the next, so memory stays bounded by one piece.
+        while True:
+            state = load_session_entry(key)
+            session_state = get_session_state(state, key)
+            offset_before = session_state.offset
 
-        subagent_transcripts_by_tool_use_id = get_subagent_transcripts_by_tool_use_id(transcript_path)
-        if subagent_transcripts_by_tool_use_id:
-            debug(f"Discovered {len(subagent_transcripts_by_tool_use_id)} subagent transcript(s)")
+            subagent_transcripts_by_tool_use_id = get_subagent_transcripts_by_tool_use_id(transcript_path)
+            if subagent_transcripts_by_tool_use_id:
+                debug(f"Discovered {len(subagent_transcripts_by_tool_use_id)} subagent transcript(s)")
 
-        workflow_agent_transcripts_by_run_id = WorkflowAgentTranscriptsByRunId(transcript_path)
+            workflow_agent_transcripts_by_run_id = WorkflowAgentTranscriptsByRunId(transcript_path)
 
-        turns, session_state = get_new_turns_from_transcript(
-            transcript_path,
-            session_state,
-            subagent_transcripts_by_tool_use_id,
-            flush_deferred_agent_turns=flush_deferred_agent_turns,
-            session_id=session_id,
-        )
-
-        # One full-file pass per firing serves every turn emitted below.
-        session_history = None
-        if turns or session_state.open_turn:
-            session_history = build_session_history(
+            turns, session_state = get_new_turns_from_transcript(
                 transcript_path,
-                get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
+                session_state,
+                subagent_transcripts_by_tool_use_id,
+                flush_deferred_agent_turns=flush_deferred_agent_turns,
+                session_id=session_id,
             )
 
-        emitted = 0
-        if turns:
-            turns_to_emit = get_turns_to_emit(
-                turns,
-                session_state,
-                flush_deferred_agent_turns=flush_deferred_agent_turns,
-            )
-            emitted = emit_and_close_ready_turns(
+            # One full-file pass per firing serves every turn emitted below.
+            session_history = None
+            if turns or session_state.open_turn:
+                session_history = build_session_history(
+                    transcript_path,
+                    get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
+                )
+
+            emitted = 0
+            if turns:
+                turns_to_emit = get_turns_to_emit(
+                    turns,
+                    session_state,
+                    flush_deferred_agent_turns=flush_deferred_agent_turns,
+                )
+                emitted = emit_and_close_ready_turns(
+                    langfuse,
+                    session_id,
+                    transcript_path,
+                    turns_to_emit,
+                    session_state,
+                    user_id=config.user_id,
+                    subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+                    trace_seed=config.trace_seed,
+                    parent_context=config.parent_context,
+                    workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+                    session_history=session_history,
+                )
+
+            session_state.turn_count += emitted
+            total_emitted += emitted
+
+            # The still-open trailing turn ships once its async activity is
+            # provably resolved (agent-less turns: at their own Stop); until
+            # then its rows keep being held and nothing is emitted.
+            emit_ready_observations_of_open_turn(
                 langfuse,
                 session_id,
                 transcript_path,
-                turns_to_emit,
                 session_state,
+                get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
                 user_id=config.user_id,
                 subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
                 trace_seed=config.trace_seed,
@@ -3465,34 +3639,13 @@ def emit_new_turns_from_transcript(
                 session_history=session_history,
             )
 
-        session_state.turn_count += emitted
-
-        # The still-open trailing turn ships once its async activity is
-        # provably resolved (agent-less turns: at their own Stop); until
-        # then its rows keep being held and nothing is emitted.
-        emit_ready_observations_of_open_turn(
-            langfuse,
-            session_id,
-            transcript_path,
-            session_state,
-            get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
-            user_id=config.user_id,
-            subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-            trace_seed=config.trace_seed,
-            parent_context=config.parent_context,
-            workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-            session_history=session_history,
-        )
-
-        # Known limitation (accepted, like the crash-between-emit-and-save
-        # duplicate window): progress is persisted before the SDK flush in
-        # main(); a dropped flush leaves emitted_keys pointing at spans that
-        # never reached the server.
-        with FileLock(LOCK_FILE):
-            state = load_hook_state()
+            # Known limitation (accepted, like the crash-between-emit-and-save
+            # duplicate window): progress is persisted before the SDK flush in
+            # main(); a dropped flush leaves emitted_keys pointing at spans that
+            # never reached the server.
             save_session_state(state, key, session_state)
-
-    return emitted
+            if not session_state.more_to_read or session_state.offset == offset_before:
+                return total_emitted
 
 
 def flush_and_shutdown_langfuse_client(langfuse: Optional[Langfuse]) -> None:

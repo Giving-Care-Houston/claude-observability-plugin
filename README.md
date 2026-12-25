@@ -82,6 +82,22 @@ disabled, or no usable runtime was found. Run `claude plugin list` from the
 directory you work in, and put uv on the `PATH` of the app that starts Claude
 Code.
 
+## State and memory (GCH fork)
+
+Each session keeps its own small state file in `~/.claude/state/sessions/`.
+An old `langfuse_state.json` is split into those files on the first run and
+renamed to `langfuse_state.json.migrated`. Settings:
+
+- `CC_LANGFUSE_STALE_HOURS` (default 6): a session that has not saved for this
+  long loses its held rows (the turn it was still waiting on). Its offset stays.
+- `CC_LANGFUSE_MAX_READ_BYTES` (default 64 MB): the most transcript bytes one
+  read takes; a bigger backlog is processed in rounds.
+- `CC_LANGFUSE_HISTORY_BYTES` (default 32 MB): generation history is rebuilt
+  from this much of the transcript's end. Older turns drop out of the history.
+
+Held rows keep text only up to `CC_LANGFUSE_MAX_CHARS`, since emission cuts
+text there anyway.
+
 ## Contributing
 
 See the [contributing guide](./CONTRIBUTING.md).

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+from tests.conftest import read_session_states
+
 
 def test_emit_new_turns_from_completed_async_agent_transcript(
     hook_module,
@@ -22,7 +24,7 @@ def test_emit_new_turns_from_completed_async_agent_transcript(
     )
 
     assert emitted == 0
-    state = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))
+    state = read_session_states(isolated_hook_state)
     assert next(iter(state.values()))["open_turn"]["rows"]
 
     # SessionEnd closes it.
@@ -36,7 +38,7 @@ def test_emit_new_turns_from_completed_async_agent_transcript(
 
     assert emitted == 1
     assert any(observation.name == "Conversational Turn" for observation in fake_langfuse.observations)
-    state = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))
+    state = read_session_states(isolated_hook_state)
     assert next(iter(state.values()))["turn_count"] == 1
     assert next(iter(state.values()))["pending_agent_turns"] == []
     assert next(iter(state.values()))["open_turn"] == {}
@@ -61,7 +63,7 @@ def test_emit_new_turns_defers_async_agent_until_session_end_flush(
     # The trailing turn is held open (its async agent may still notify and
     # Claude may continue), so it is neither emitted nor deferred yet.
     assert emitted == 0
-    state = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))
+    state = read_session_states(isolated_hook_state)
     assert next(iter(state.values()))["pending_agent_turns"] == []
     assert next(iter(state.values()))["open_turn"]["rows"]
 
@@ -74,7 +76,7 @@ def test_emit_new_turns_defers_async_agent_until_session_end_flush(
     )
 
     assert emitted == 1
-    state = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))
+    state = read_session_states(isolated_hook_state)
     assert next(iter(state.values()))["turn_count"] == 1
     assert next(iter(state.values()))["pending_agent_turns"] == []
 

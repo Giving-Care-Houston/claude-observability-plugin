@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from tests.conftest import read_session_states
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -102,24 +104,19 @@ def test_entry_of_another_session_survives_the_emit(
     isolated_hook_state: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The write must re-read the file, or it deletes a concurrent entry.
+    """A session saved during another session's emit keeps its entry."""
+    other = hook_module.session_state_path("d" * 64)
 
-    The state file holds every session. A session that saves from the copy it
-    loaded before its emit writes back a file without the entries that other
-    sessions saved meanwhile.
-    """
     def other_session_saves() -> None:
-        with hook_module.FileLock(hook_module.LOCK_FILE):
-            state = hook_module.load_hook_state()
-            state["other-session-key"] = {"offset": 42, "updated": datetime.now(timezone.utc).isoformat()}
-            hook_module.save_hook_state(state)
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text(json.dumps({"offset": 42, "updated": _now_iso()}), encoding="utf-8")
 
     _during_emit(hook_module, monkeypatch, other_session_saves)
 
     _run_emit(hook_module, fake_langfuse, "session-simple", fixture_transcript_path("simple_turn"))
 
-    state = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))
-    assert "other-session-key" in state, "the emit deleted the entry of a concurrent session"
+    state = read_session_states(isolated_hook_state)
+    assert state["d" * 64]["offset"] == 42, "the emit deleted the entry of a concurrent session"
     assert len(state) == 2, "the session under test did not save its own entry"
 
 
@@ -135,7 +132,7 @@ def test_a_stale_session_lock_file_is_swept(hook_module: Any, isolated_hook_stat
     orphan.touch()
     _age(orphan, 365)
 
-    hook_module.save_hook_state({})
+    hook_module.sweep_session_states()
 
     assert not orphan.exists(), "orphaned lock files accumulate in the state directory forever"
 
@@ -152,7 +149,7 @@ def test_a_fresh_session_lock_file_is_never_swept(
     running.parent.mkdir(parents=True, exist_ok=True)
     running.touch()
 
-    hook_module.save_hook_state({})
+    hook_module.sweep_session_states()
 
     assert running.exists(), "the sweep deleted a lock file that a live run may hold"
 
@@ -167,7 +164,10 @@ def test_the_sweep_keeps_the_lock_of_a_live_entry(
     lock_path.touch()
     _age(lock_path, 365)
 
-    hook_module.save_hook_state({key: {"offset": 1, "updated": _now_iso()}})
+    live = hook_module.session_state_path(key)
+    live.parent.mkdir(parents=True, exist_ok=True)
+    live.write_text(json.dumps({"offset": 1, "updated": _now_iso()}), encoding="utf-8")
+    hook_module.sweep_session_states()
 
     assert lock_path.exists(), "the sweep removed the lock file of a live session"
 
@@ -181,7 +181,7 @@ def test_the_sweep_leaves_the_global_lock_alone(
     global_lock.touch()
     _age(global_lock, 365)
 
-    hook_module.save_hook_state({})
+    hook_module.sweep_session_states()
 
     assert global_lock.exists(), "the sweep deleted the global lock file"
 
