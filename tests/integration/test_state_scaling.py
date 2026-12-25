@@ -143,7 +143,8 @@ def test_an_existing_state_file_migrates_without_sending_turns_twice(
     stamp = time.time() - (hook_module.LEGACY_RETIRE_HOURS + 1) * 3600
     os.utime(legacy, (stamp, stamp))
     assert _emit(hook_module, fake_langfuse, "session-m", transcript) == 0
-    assert not legacy.exists(), "an old file nobody writes anymore should be retired"
+    assert hook_module.legacy_retired_marker().exists(), "an old file nobody writes anymore should be retired"
+    assert set(json.loads(legacy.read_text(encoding="utf-8"))[key]) <= set(hook_module.LEGACY_POSITION_FIELDS)
 
 
 def test_a_session_moving_off_the_old_hook_continues_from_its_newest_entry(
@@ -252,3 +253,30 @@ def test_migrated_dead_sessions_are_swept_without_waiting(
 
     dead = json.loads(hook_module.session_state_path(f"{0:064x}").read_text(encoding="utf-8"))
     assert dead["open_turn"] == {}, "migrated files looked fresh, so their held rows stayed"
+
+
+def test_an_old_hook_waking_after_retirement_keeps_its_offset(
+    hook_module: Any, fixture_transcript_path: Any, fake_langfuse: Any, isolated_hook_state: Path
+) -> None:
+    """An old-hook session idle for over a day still reads langfuse_state.json.
+    Retiring that file must leave its offset there, or it resends its whole transcript;
+    and the file left behind must be small, since a new session parses it once."""
+    _write_legacy_state_with_dead_sessions(isolated_hook_state, count=200)
+    legacy = isolated_hook_state / "langfuse_state.json"
+    size_before = legacy.stat().st_size
+
+    _emit(hook_module, fake_langfuse, "session-a", fixture_transcript_path("simple_turn"))
+
+    assert legacy.exists(), "an old hook that wakes up would start from byte 0"
+    kept = json.loads(legacy.read_text(encoding="utf-8"))
+    assert kept[f"{0:064x}"]["offset"] == 10 and kept[f"{0:064x}"]["turn_count"] == 1
+    assert legacy.stat().st_size < size_before / 100, "the kept file still carries held rows"
+    own = json.loads(hook_module.session_state_path(f"{0:064x}").read_text(encoding="utf-8"))
+    assert own["offset"] == 10
+
+    # Retired once: a later run with the kept file idle again does not split it again.
+    stamp = time.time() - (hook_module.LEGACY_RETIRE_HOURS + 1) * 3600
+    os.utime(legacy, (stamp, stamp))
+    hook_module.session_state_path(f"{1:064x}").unlink()
+    _emit(hook_module, fake_langfuse, "session-b", fixture_transcript_path("tool_turn"))
+    assert not hook_module.session_state_path(f"{1:064x}").exists()

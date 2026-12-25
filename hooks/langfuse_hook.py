@@ -169,6 +169,9 @@ SESSION_TTL_DAYS = 30
 # Sessions started before this fork keep writing the old single file until
 # they restart; it is split and renamed once nobody has written it this long.
 LEGACY_RETIRE_HOURS = 24
+# A catch-up stops between pieces after this many seconds, well inside the Stop
+# hook timeout in hooks/hooks.json (120 s), so a cancel never lands mid-piece.
+RUN_BUDGET_S = _int_opt("CC_LANGFUSE_RUN_BUDGET_S", 60)
 
 
 @dataclass
@@ -562,15 +565,25 @@ def _slim_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
             entry[field_name] = slim_held_value(entry[field_name])
     return entry
 
+def legacy_retired_marker() -> Path:
+    return sessions_dir() / ".legacy_retired"
+
 def retire_idle_legacy_state() -> None:
-    """Split and rename the old single file once nothing has written it for
-    LEGACY_RETIRE_HOURS. One stat per run."""
+    """Split the old single file once nothing has written it for
+    LEGACY_RETIRE_HOURS. One or two stats per run."""
+    if legacy_retired_marker().exists():
+        return
     try:
         idle_s = time.time() - STATE_FILE.stat().st_mtime
     except OSError:
         return
     if idle_s > LEGACY_RETIRE_HOURS * 3600:
         migrate_legacy_state()
+
+# What an old hook needs to carry on from where it stopped. Held rows are left
+# out: they are what made the file big, and after a day idle the sweep would
+# have dropped them anyway (STALE_HELD_HOURS).
+LEGACY_POSITION_FIELDS = ("offset", "buffer", "turn_count", "turn_numbers", "updated")
 
 def legacy_entry(key: str) -> Dict[str, Any]:
     """This session's entry in the old single file, while that file is live.
@@ -581,7 +594,11 @@ def legacy_entry(key: str) -> Dict[str, Any]:
     return _slim_entry(entry) if isinstance(entry, dict) else {}
 
 def migrate_legacy_state() -> None:
-    """Split the old single state file into per-session files, once."""
+    """Split the old single state file into per-session files, once.
+
+    The old file stays, cut down to each session's position: a session still
+    running an old hook reads only that file, and without its offset it would
+    send its whole transcript again."""
     if not STATE_FILE.exists():
         return
     # Generous timeout: a big legacy file takes seconds to split, and every
@@ -607,7 +624,13 @@ def migrate_legacy_state() -> None:
             except (TypeError, ValueError, OSError):
                 pass
             migrated += 1
-        os.replace(STATE_FILE, STATE_FILE.with_name(STATE_FILE.name + ".migrated"))
+        positions = {
+            key: {f: entry[f] for f in LEGACY_POSITION_FIELDS if f in entry}
+            for key, entry in (legacy.items() if isinstance(legacy, dict) else [])
+            if isinstance(entry, dict)
+        }
+        _write_json_atomic(STATE_FILE, positions)
+        legacy_retired_marker().touch()
         info(f"migrated {migrated} session(s) from {STATE_FILE.name} to {sessions_dir()}")
 
 def load_session_entry(key: str) -> Dict[str, Any]:
@@ -747,16 +770,21 @@ def sweep_session_states() -> None:
             pass
 
 
-def save_session_state(global_state: Dict[str, Any], key: str, session_state: SessionState) -> None:
+def save_session_state(global_state: Dict[str, Any], key: str, session_state: SessionState) -> bool:
     update_session_state(global_state, key, session_state)
     entry = dict(global_state[key])
     entry["open_turn"] = slim_held_value(entry["open_turn"])
     entry["pending_agent_turns"] = slim_held_value(entry["pending_agent_turns"])
     try:
         _write_json_atomic(session_state_path(key), entry)
+    except Exception as e:
+        info(f"state save failed, stopping this run: {type(e).__name__}: {e}")
+        return False
+    try:
         sweep_session_states()
     except Exception as e:
-        debug(f"save_session_state failed: {e}")
+        debug(f"sweep failed: {e}")
+    return True
 
 
 # ----------------- Transcript row parsing -----------------
@@ -3590,6 +3618,7 @@ def emit_new_turns_from_transcript(
 ) -> int:
     key = get_session_state_key(session_id, str(transcript_path))
 
+    started = time.monotonic()
     with FileLock(get_session_lock_path(key)):
         total_emitted = 0
         while True:
@@ -3645,27 +3674,35 @@ def emit_new_turns_from_transcript(
 
             # The still-open trailing turn ships once its async activity is
             # provably resolved (agent-less turns: at their own Stop); until
-            # then its rows keep being held and nothing is emitted.
-            emit_ready_observations_of_open_turn(
-                langfuse,
-                session_id,
-                transcript_path,
-                session_state,
-                get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
-                user_id=config.user_id,
-                subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-                trace_seed=config.trace_seed,
-                parent_context=config.parent_context,
-                workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-                session_history=session_history,
-            )
+            # then its rows keep being held and nothing is emitted. A piece
+            # that stopped short of the file end may have cut the turn, and
+            # its root output is final once sent, so wait for the last piece.
+            if not session_state.more_to_read:
+                emit_ready_observations_of_open_turn(
+                    langfuse,
+                    session_id,
+                    transcript_path,
+                    session_state,
+                    get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
+                    user_id=config.user_id,
+                    subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+                    trace_seed=config.trace_seed,
+                    parent_context=config.parent_context,
+                    workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+                    session_history=session_history,
+                )
 
             # Known limitation (accepted, like the crash-between-emit-and-save
             # duplicate window): progress is persisted before the SDK flush in
             # main(); a dropped flush leaves emitted_keys pointing at spans that
             # never reached the server.
-            save_session_state(state, key, session_state)
-            if not session_state.more_to_read or session_state.offset == offset_before:
+            # A failed save means the next piece would start from the old
+            # offset and send this piece again, so stop here.
+            saved = save_session_state(state, key, session_state)
+            if not saved or not session_state.more_to_read or session_state.offset == offset_before:
+                return total_emitted
+            if time.monotonic() - started > RUN_BUDGET_S:
+                info(f"catch-up paused at byte {session_state.offset} after {RUN_BUDGET_S}s; the next run continues")
                 return total_emitted
 
 

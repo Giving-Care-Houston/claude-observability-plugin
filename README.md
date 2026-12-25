@@ -88,12 +88,18 @@ Each session keeps its own small state file in `~/.claude/state/sessions/`.
 An old `langfuse_state.json` stays in place while sessions started on an older
 hook still write it: a session with no file of its own takes its entry from it
 once. After 24 hours with no writes it is split into per-session files and
-renamed to `langfuse_state.json.migrated`. Settings:
+cut down to each session's position (offset, counters), so an old hook that
+wakes later carries on instead of resending its transcript. Settings:
 
 - `CC_LANGFUSE_STALE_HOURS` (default 6): a session that has not saved for this
   long loses its held rows (the turn it was still waiting on). Its offset stays.
 - `CC_LANGFUSE_MAX_READ_BYTES` (default 64 MB): the most transcript bytes one
   read takes; a bigger backlog is processed in rounds.
+- `CC_LANGFUSE_RUN_BUDGET_S` (default 60): a catch-up stops between rounds
+  after this long; the next run continues. The hooks' `timeout` in
+  `hooks/hooks.json` is 120 s, so Claude Code never cuts a round in half.
+  SessionEnd hooks share a 1.5 s budget that plugin timeouts cannot raise; set
+  `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` to give them more.
 - `CC_LANGFUSE_HISTORY_BYTES` (default 32 MB): generation history is rebuilt
   from this much of the transcript's end. Older turns drop out of the history.
 
