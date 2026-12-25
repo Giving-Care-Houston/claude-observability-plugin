@@ -159,9 +159,7 @@ def _int_opt(name: str, default: int) -> int:
     except ValueError:
         return default
 
-# A session that has not saved for this long is treated as dead: its held rows
-# are dropped (offset and counters stay). Sessions that end without SessionEnd
-# otherwise keep their open turn on disk until the 30-day TTL.
+# Idle this long = dead: held rows are dropped, offset and counters stay.
 STALE_HELD_HOURS = _int_opt("CC_LANGFUSE_STALE_HOURS", 6)
 # Most transcript bytes one read takes; a bigger backlog is processed in rounds.
 MAX_READ_BYTES = _int_opt("CC_LANGFUSE_MAX_READ_BYTES", 64 * 1024 * 1024)
@@ -521,9 +519,7 @@ class FileLock:
 
 
 # ----------------- State file reading and writing -----------------
-# One small JSON file per session under STATE_DIR/sessions, so a run reads and
-# writes only its own session. The old single file (every session in one
-# document, rewritten on every turn) is split once by migrate_legacy_state.
+# One small JSON file per session under STATE_DIR/sessions.
 def sessions_dir() -> Path:
     return STATE_DIR / "sessions"
 
@@ -1000,15 +996,12 @@ def read_new_jsonl(transcript_path: Path, session_state: SessionState) -> Tuple[
         with open(transcript_path, "rb") as f:
             f.seek(session_state.offset)
             chunk = f.read(MAX_READ_BYTES)
-            # A line longer than the cap is read to its end, so a piece
-            # always holds at least one whole row.
             while b"\n" not in chunk:
                 more = f.read(MAX_READ_BYTES)
                 if not more:
                     break
                 chunk += more
             if f.tell() < file_size:
-                # Stopped early: keep only complete lines for this round.
                 cut = chunk.rfind(b"\n")
                 if cut >= 0:
                     chunk = chunk[: cut + 1]
@@ -3575,8 +3568,6 @@ def emit_new_turns_from_transcript(
 
     with FileLock(get_session_lock_path(key)):
         total_emitted = 0
-        # A backlog bigger than MAX_READ_BYTES is processed in rounds, each
-        # saved before the next, so memory stays bounded by one piece.
         while True:
             state = load_session_entry(key)
             session_state = get_session_state(state, key)

@@ -64,7 +64,7 @@ def test_2000_dead_sessions_do_not_slow_a_run(
     _write_legacy_state_with_dead_sessions(isolated_hook_state)
     transcript = fixture_transcript_path("simple_turn")
 
-    _emit(hook_module, fake_langfuse, "session-a", transcript)  # may pay a one-time migration
+    _emit(hook_module, fake_langfuse, "session-a", transcript)
 
     start = time.perf_counter()
     _emit(hook_module, fake_langfuse, "session-b", transcript)
@@ -124,7 +124,6 @@ def test_an_existing_state_file_migrates_without_sending_turns_twice(
     shutil.copy(fixture_transcript_path("simple_turn"), transcript)
     assert _emit(hook_module, fake_langfuse, "session-m", transcript) == 1
 
-    # Rewrite what the run saved into the old single-file layout.
     key = hook_module.get_session_state_key("session-m", str(transcript))
     entry = _session_entry(hook_module, "session-m", transcript)
     shutil.rmtree(hook_module.sessions_dir())
